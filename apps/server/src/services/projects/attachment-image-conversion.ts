@@ -22,6 +22,7 @@ export class ImageConversionError extends Error {}
 export const MAX_CONVERTED_IMAGE_PIXELS = 64_000_000;
 
 const JPEG_QUALITY = 90;
+const MAX_JPEG_DIMENSION = 65_535;
 
 const CONVERTIBLE_IMAGE_MIME_TYPES = new Map<string, ConvertibleImageFormat>([
   ["image/heic", "heif"],
@@ -47,7 +48,11 @@ export async function convertImageForProviders(
   format: ConvertibleImageFormat,
 ): Promise<ConvertedImage> {
   const image = await decodeImage(bytes, format);
-  if (hasTransparency(image)) {
+  if (
+    hasTransparency(image) ||
+    image.width > MAX_JPEG_DIMENSION ||
+    image.height > MAX_JPEG_DIMENSION
+  ) {
     return {
       bytes: encodePng(image),
       mimeType: "image/png",
@@ -77,48 +82,58 @@ async function decodeImage(
   bytes: Uint8Array,
   format: ConvertibleImageFormat,
 ): Promise<RgbaImage> {
-  switch (format) {
-    case "heif":
-      return decodeHeifImage(bytes);
-    case "tiff":
-      return decodeTiffImage(bytes);
-    case "bmp":
-      return decodeBmpImage(bytes);
+  try {
+    switch (format) {
+      case "heif":
+        return await decodeHeifImage(bytes);
+      case "tiff":
+        return decodeTiffImage(bytes);
+      case "bmp":
+        return decodeBmpImage(bytes);
+    }
+  } catch (error) {
+    if (error instanceof ImageConversionError) throw error;
+    throw new ImageConversionError(
+      error instanceof Error ? error.message : `${format} decoding failed`,
+    );
   }
 }
 
 async function decodeHeifImage(bytes: Uint8Array): Promise<RgbaImage> {
-  const image = await decodeHeif({ buffer: bytes }).catch((error: unknown) => {
-    throw new ImageConversionError(
-      error instanceof Error ? error.message : "HEIF decoding failed",
+  const images = await decodeHeif.all({ buffer: bytes });
+  try {
+    const first = images[0];
+    if (!first) throw new ImageConversionError("HEIF has no image");
+    checkedDimensions(first.width, first.height);
+    const image = await first.decode();
+    return checkedImage(
+      image.width,
+      image.height,
+      new Uint8Array(
+        image.data.buffer,
+        image.data.byteOffset,
+        image.data.byteLength,
+      ),
     );
-  });
-  return checkedImage(
-    image.width,
-    image.height,
-    new Uint8Array(
-      image.data.buffer,
-      image.data.byteOffset,
-      image.data.byteLength,
-    ),
-  );
+  } finally {
+    images.dispose();
+  }
 }
 
 function decodeTiffImage(bytes: Uint8Array): RgbaImage {
-  try {
-    const buffer = Buffer.from(bytes);
-    const ifds = UTIF.decode(buffer);
-    const page = ifds[0];
-    if (!page) throw new ImageConversionError("TIFF has no image");
-    UTIF.decodeImage(buffer, page);
-    checkedDimensions(page.width, page.height);
-    return checkedImage(page.width, page.height, UTIF.toRGBA8(page));
-  } catch (error) {
-    if (error instanceof ImageConversionError) throw error;
-    throw new ImageConversionError(
-      error instanceof Error ? error.message : "TIFF decoding failed",
-    );
-  }
+  const buffer = Buffer.from(bytes);
+  const page = UTIF.decode(buffer)[0];
+  if (!page) throw new ImageConversionError("TIFF has no image");
+  checkedDimensions(tiffTag(page, "t256"), tiffTag(page, "t257"));
+  UTIF.decodeImage(buffer, page);
+  return checkedImage(page.width, page.height, UTIF.toRGBA8(page));
+}
+
+function tiffTag(page: UTIF.IFD, tag: string): number {
+  const value = page[tag];
+  const first =
+    value instanceof Uint8Array || Array.isArray(value) ? value[0] : value;
+  return typeof first === "number" ? first : 0;
 }
 
 const BMP_FILE_HEADER_BYTES = 14;
@@ -228,6 +243,9 @@ function readBmpMasks(
   }
   const maskOffset = BMP_FILE_HEADER_BYTES + 40;
   const hasAlphaMask = headerSize >= 56 || compression === BI_ALPHABITFIELDS;
+  if (maskOffset + (hasAlphaMask ? 16 : 12) > view.byteLength) {
+    throw new ImageConversionError("Truncated BMP color masks");
+  }
   return {
     red: view.getUint32(maskOffset, true),
     green: view.getUint32(maskOffset + 4, true),

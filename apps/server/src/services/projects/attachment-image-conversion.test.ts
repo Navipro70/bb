@@ -77,6 +77,64 @@ function expectGradient(
   }
 }
 
+function bmp24(width: number, height: number): Uint8Array {
+  const rowBytes = Math.ceil((width * 3) / 4) * 4;
+  const bytes = new Uint8Array(54 + rowBytes * height);
+  const view = new DataView(bytes.buffer);
+  view.setUint16(0, 0x424d);
+  view.setUint32(2, bytes.byteLength, true);
+  view.setUint32(10, 54, true);
+  view.setUint32(14, 40, true);
+  view.setInt32(18, width, true);
+  view.setInt32(22, height, true);
+  view.setUint16(26, 1, true);
+  view.setUint16(28, 24, true);
+  bytes.fill(0x80, 54);
+  return bytes;
+}
+
+function bitfieldsBmpWithoutMasks(): Uint8Array {
+  const bytes = new Uint8Array(54);
+  const view = new DataView(bytes.buffer);
+  view.setUint16(0, 0x424d);
+  view.setUint32(2, 54, true);
+  view.setUint32(10, 54, true);
+  view.setUint32(14, 40, true);
+  view.setInt32(18, 1, true);
+  view.setInt32(22, 1, true);
+  view.setUint16(26, 1, true);
+  view.setUint16(28, 32, true);
+  view.setUint32(30, 3, true);
+  return bytes;
+}
+
+function tiffHeader(width: number, height: number): Uint8Array {
+  const entries: Array<[number, number, number]> = [
+    [256, 4, width],
+    [257, 4, height],
+    [258, 3, 8],
+    [259, 3, 1],
+    [262, 3, 1],
+    [273, 4, 8 + 2 + 12 * 7 + 4],
+    [279, 4, width * height],
+  ];
+  const bytes = new Uint8Array(8 + 2 + entries.length * 12 + 4 + 16);
+  const view = new DataView(bytes.buffer);
+  view.setUint16(0, 0x4949);
+  view.setUint16(2, 42, true);
+  view.setUint32(4, 8, true);
+  view.setUint16(8, entries.length, true);
+  entries.forEach(([tag, type, value], index) => {
+    const offset = 10 + index * 12;
+    view.setUint16(offset, tag, true);
+    view.setUint16(offset + 2, type, true);
+    view.setUint32(offset + 4, 1, true);
+    if (type === 3) view.setUint16(offset + 8, value, true);
+    else view.setUint32(offset + 8, value, true);
+  });
+  return bytes;
+}
+
 describe("convertibleImageFormat", () => {
   it.each([
     ["image/heic", "heif"],
@@ -185,5 +243,28 @@ describe("convertImageForProviders", () => {
     await expect(convertImageForProviders(huge, "bmp")).rejects.toThrow(
       /megapixel conversion limit/u,
     );
+  });
+  it("checks TIFF dimensions before it decodes any pixels", async () => {
+    await expect(
+      convertImageForProviders(tiffHeader(100_000, 100_000), "tiff"),
+    ).rejects.toThrow(/megapixel conversion limit/u);
+  });
+
+  it("turns a truncated BITFIELDS BMP into a conversion error", async () => {
+    await expect(
+      convertImageForProviders(bitfieldsBmpWithoutMasks(), "bmp"),
+    ).rejects.toBeInstanceOf(ImageConversionError);
+  });
+
+  it("writes PNG for an opaque image wider than JPEG allows", async () => {
+    const converted = await convertImageForProviders(bmp24(65_536, 1), "bmp");
+    expect(converted).toMatchObject({
+      mimeType: "image/png",
+      extension: ".png",
+    });
+    expect(decodePng(converted.bytes)).toMatchObject({
+      width: 65_536,
+      height: 1,
+    });
   });
 });

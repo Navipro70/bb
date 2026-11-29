@@ -5,7 +5,19 @@ declare module "heic-decode" {
     data: Uint8ClampedArray;
   }
 
-  export default function decode(input: {
-    buffer: Uint8Array;
-  }): Promise<DecodedHeifImage>;
+  interface HeifImageHandle {
+    width: number;
+    height: number;
+    decode(): Promise<DecodedHeifImage>;
+  }
+
+  interface HeifDecode {
+    (input: { buffer: Uint8Array }): Promise<DecodedHeifImage>;
+    all(input: {
+      buffer: Uint8Array;
+    }): Promise<HeifImageHandle[] & { dispose(): void }>;
+  }
+
+  const decode: HeifDecode;
+  export default decode;
 }
